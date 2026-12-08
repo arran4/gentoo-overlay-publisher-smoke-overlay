@@ -1,0 +1,150 @@
+name: Test publisher against overlay branches
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: branch-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: Publisher / ${{ matrix.fixture }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fixture: thin
+            ref: 311ffad8ef05bc3e8a2f5ff5f7ae669f03254e8f
+          - fixture: thick
+            ref: cbdee2f2c2d9711ca0afa3b23dedfa74373331ae
+    steps:
+      - name: Check out fixture snapshot
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.ref }}
+          path: overlay
+          persist-credentials: false
+
+      - name: Check out publisher under test
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arran4/gentoo-overlay-publisher
+          ref: 94c8747eeb538eba11e7a0e5cdaf0f096c00d6c4
+          path: publisher
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: publisher/go.mod
+          cache: false
+
+      - name: Build publisher
+        working-directory: publisher
+        run: go build -trimpath -o "$RUNNER_TEMP/publisher" ./cmd/gentoo-overlay-publisher
+
+      - name: Apply existing published release and rerun
+        shell: bash
+        env:
+          GENTOO_SOURCE_TOKEN: ${{ github.token }}
+          FIXTURE: ${{ matrix.fixture }}
+        run: |
+          set -euo pipefail
+          target=(--overlay-dir "$GITHUB_WORKSPACE/overlay" --release-repository arran4/header --tag v0.0.6 --source github-release --package app-text/header-bin --license MIT --format=json)
+          "$RUNNER_TEMP/publisher" apply "${target[@]}" > "$RUNNER_TEMP/first.json"
+          jq -e '.status == "applied" and .release.tag == "v0.0.6" and .gentoo_version == "0.0.6"' "$RUNNER_TEMP/first.json"
+          "$RUNNER_TEMP/publisher" apply "${target[@]}" > "$RUNNER_TEMP/repeat.json"
+          jq -e '.status == "noop"' "$RUNNER_TEMP/repeat.json"
+          cd overlay
+          git diff --exit-code
+          git diff --cached --exit-code
+          while IFS= read -r -d '' file; do
+            case "$file" in
+              app-text/header-bin/*|metadata/md5-cache/app-text/header-bin-0.0.6) ;;
+              *) printf 'Unexpected untracked file: %s\n' "$file" >&2; exit 1 ;;
+            esac
+          done < <(git ls-files --others --exclude-standard -z)
+          test -f app-text/header-bin/header-bin-0.0.6.ebuild
+          bash -n app-text/header-bin/header-bin-0.0.6.ebuild
+
+      - name: Independently validate Manifest records
+        working-directory: overlay
+        shell: bash
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+
+          thick = os.environ["FIXTURE"] == "thick"
+          assert f"thin-manifests = {str(not thick).lower()}" in Path("metadata/layout.conf").read_text()
+
+          for package in (Path("app-misc/overlay-publisher-smoke"), Path("app-text/header-bin")):
+              records = {}
+              for line in (package / "Manifest").read_text().splitlines():
+                  kind, name, size, *hashes = line.split()
+                  assert (kind, name) not in records, (kind, name)
+                  assert len(hashes) == 4 and hashes[::2] == ["BLAKE2B", "SHA512"], line
+                  records[kind, name] = (int(size), hashes)
+                  if kind == "DIST":
+                      assert int(size) > 0, line
+                      continue
+                  assert thick, line
+                  data = (package / ("files" if kind == "AUX" else "") / name).read_bytes()
+                  assert int(size) == len(data), line
+                  assert hashes[1].lower() == hashlib.blake2b(data).hexdigest(), line
+                  assert hashes[3].lower() == hashlib.sha512(data).hexdigest(), line
+              expected = {}
+              if thick:
+                  for file in package.rglob("*"):
+                      if not file.is_file() or file.name == "Manifest":
+                          continue
+                      rel = file.relative_to(package)
+                      if rel.parts[0] == "files":
+                          kind, name = "AUX", rel.relative_to("files").as_posix()
+                      else:
+                          kind = "EBUILD" if file.suffix == ".ebuild" else "MISC"
+                          name = rel.as_posix()
+                      expected[kind, name] = True
+              assert set(expected) == {key for key in records if key[0] != "DIST"}, package
+              if package.name == "header-bin":
+                  assert sum(kind == "DIST" for kind, _ in records) == 3, records
+              else:
+                  assert not any(kind == "DIST" for kind, _ in records), records
+          PY
+
+      - name: Install real release and existing fixture with Portage
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage3=gentoo/stage3@sha256:b49a69efcf22e141a2cc5e6a08fe75d651463d8ecec0ec055c2da4b97056ec89
+          portage=gentoo/portage@sha256:ba123797c5c0f8b5c3de0af4cddbaf5878e9d277161dbdb45e740c7d449f7058
+          container="smoke-portage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -v "$container" >/dev/null 2>&1 || true' EXIT
+          docker create --name "$container" -v /var/db/repos/gentoo "$portage" /bin/true >/dev/null
+          if ! docker run --rm --volumes-from "$container:ro" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/overlay,dst=/var/db/repos/smoke,readonly" \
+            "$stage3" /bin/bash -euc '
+              mkdir -p /etc/portage/repos.conf /etc/portage/package.accept_keywords
+              printf "%s\n" "[gentoo]" "location = /var/db/repos/gentoo" > /etc/portage/repos.conf/gentoo.conf
+              printf "%s\n" "[gentoo-overlay-publisher-smoke-overlay]" "location = /var/db/repos/smoke" "masters = gentoo" > /etc/portage/repos.conf/smoke.conf
+              printf "%s\n" "=app-text/header-bin-0.0.6 ~amd64" "=app-misc/overlay-publisher-smoke-0.1.0 ~amd64" > /etc/portage/package.accept_keywords/smoke
+              emerge --color=n --ask=n --oneshot --verbose \
+                =app-text/header-bin-0.0.6::gentoo-overlay-publisher-smoke-overlay \
+                =app-misc/overlay-publisher-smoke-0.1.0::gentoo-overlay-publisher-smoke-overlay
+              test -x /usr/bin/header
+              /usr/bin/header --help
+              /usr/bin/overlay-publisher-smoke | grep -Fx "Gentoo Overlay Publisher smoke fixture 0.1.0"
+            ' > "$RUNNER_TEMP/portage.log" 2>&1; then
+            tail -100 "$RUNNER_TEMP/portage.log" | sed -E 's#(https?://[^ ?]+)\?[^ ]*#\1?<redacted>#g'
+            exit 1
+          fi
+          grep -E '>>> .*merged\.|Gentoo Overlay Publisher smoke fixture' "$RUNNER_TEMP/portage.log"
