@@ -21,9 +21,9 @@ jobs:
       matrix:
         include:
           - fixture: thin
-            ref: 311ffad8ef05bc3e8a2f5ff5f7ae669f03254e8f
+            ref: f66bc66d4e69d2ec007abdd2f5265070e5e5c580
           - fixture: thick
-            ref: cbdee2f2c2d9711ca0afa3b23dedfa74373331ae
+            ref: c044a7a2c81ebc89f949f469745f2323f2fcc202
     steps:
       - name: Check out fixture snapshot
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -60,22 +60,27 @@ jobs:
           git config user.name "Smoke test"
           git config user.email "smoke@example.invalid"
           baseline="$(git rev-parse HEAD)"
+          cat > "$RUNNER_TEMP/base.yaml" <<'YAML'
+          version: 1
+          gentoo_overlays:
+            - name: header
+              category: app-text
+              maintainers:
+                - type: person
+                  name: Arran Ubels
+                  email: gentoo@arran4.com
+          YAML
           for version in 0.0.5 0.0.6; do
-            "$RUNNER_TEMP/publisher" apply --tag "v$version" "${target[@]}" > "$RUNNER_TEMP/first.json"
+            "$RUNNER_TEMP/publisher" apply --tag "v$version" --config "$RUNNER_TEMP/base.yaml" "${target[@]}" > "$RUNNER_TEMP/first.json"
             jq -e --arg version "$version" '.status == "applied" and .release.tag == ("v"+$version) and .gentoo_version == $version' "$RUNNER_TEMP/first.json"
-            "$RUNNER_TEMP/publisher" apply --tag "v$version" "${target[@]}" > "$RUNNER_TEMP/repeat.json"
+            "$RUNNER_TEMP/publisher" apply --tag "v$version" --config "$RUNNER_TEMP/base.yaml" "${target[@]}" > "$RUNNER_TEMP/repeat.json"
             jq -e '.status == "noop"' "$RUNNER_TEMP/repeat.json"
             git add -- app-text/header-bin
             git commit -m "Smoke: publish header $version"
             test -z "$(git status --porcelain)"
           done
-          cat > "$RUNNER_TEMP/revision.yaml" <<'YAML'
-          version: 1
-          gentoo_overlays:
-            - name: header
-              category: app-text
-              description: Smoke test revised package description
-          YAML
+          cp "$RUNNER_TEMP/base.yaml" "$RUNNER_TEMP/revision.yaml"
+          printf '    description: Smoke test revised package description\n' >> "$RUNNER_TEMP/revision.yaml"
           "$RUNNER_TEMP/publisher" apply --tag v0.0.6 --config "$RUNNER_TEMP/revision.yaml" "${target[@]}" > "$RUNNER_TEMP/revision.json"
           jq -e '.status == "applied" and .gentoo_version == "0.0.6-r1"' "$RUNNER_TEMP/revision.json"
           "$RUNNER_TEMP/publisher" apply --tag v0.0.6 --config "$RUNNER_TEMP/revision.yaml" "${target[@]}" > "$RUNNER_TEMP/repeat.json"
@@ -211,7 +216,7 @@ jobs:
 
       - name: Build independent G2 linter
         working-directory: g2
-        run: go build -trimpath -o "$RUNNER_TEMP/g2" ./cmd/g2
+        run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/g2" ./cmd/g2
 
       - name: Upload generated package history for inspection
         if: always()
@@ -228,4 +233,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/g2" lint repo -format github-actions -fail-severity error "$GITHUB_WORKSPACE/overlay"
+          stage3=gentoo/stage3@sha256:b49a69efcf22e141a2cc5e6a08fe75d651463d8ecec0ec055c2da4b97056ec89
+          portage=gentoo/portage@sha256:ba123797c5c0f8b5c3de0af4cddbaf5878e9d277161dbdb45e740c7d449f7058
+          container="g2-lint-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -v "$container" >/dev/null 2>&1 || true' EXIT
+          docker create --name "$container" -v /var/db/repos/gentoo "$portage" /bin/true >/dev/null
+          docker run --rm --volumes-from "$container:ro" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/overlay,dst=/var/db/repos/smoke,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/g2,dst=/usr/local/bin/g2,readonly" \
+            "$stage3" /usr/local/bin/g2 lint repo -format github-actions -fail-severity error /var/db/repos/smoke
