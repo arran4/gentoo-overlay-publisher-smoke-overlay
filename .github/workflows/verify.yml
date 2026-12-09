@@ -74,13 +74,21 @@ jobs:
 
       - name: Build G2
         working-directory: g2
-        run: go build -trimpath -o "$RUNNER_TEMP/g2" ./cmd/g2
+        run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/g2" ./cmd/g2
 
       - name: Lint the entire proposed overlay
         shell: bash
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/g2" lint repo -format github-actions -fail-severity error "$GITHUB_WORKSPACE/overlay"
+          stage3=gentoo/stage3@sha256:b49a69efcf22e141a2cc5e6a08fe75d651463d8ecec0ec055c2da4b97056ec89
+          portage=gentoo/portage@sha256:ba123797c5c0f8b5c3de0af4cddbaf5878e9d277161dbdb45e740c7d449f7058
+          container="g2-lint-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -v "$container" >/dev/null 2>&1 || true' EXIT
+          docker create --name "$container" -v /var/db/repos/gentoo "$portage" /bin/true >/dev/null
+          docker run --rm --volumes-from "$container:ro" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/overlay,dst=/var/db/repos/smoke,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/g2,dst=/usr/local/bin/g2,readonly" \
+            "$stage3" /usr/local/bin/g2 lint repo -format github-actions -fail-severity error /var/db/repos/smoke
 
       - name: Install all proposed package versions using Portage
         shell: bash
