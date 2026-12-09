@@ -49,29 +49,47 @@ jobs:
         working-directory: publisher
         run: go build -trimpath -o "$RUNNER_TEMP/publisher" ./cmd/gentoo-overlay-publisher
 
-      - name: Apply existing published release and rerun
+      - name: Apply two releases and a revision, committing each tested snapshot
         shell: bash
         env:
           GENTOO_SOURCE_TOKEN: ${{ github.token }}
-          FIXTURE: ${{ matrix.fixture }}
         run: |
           set -euo pipefail
-          target=(--overlay-dir "$GITHUB_WORKSPACE/overlay" --release-repository arran4/header --tag v0.0.6 --source github-release --package app-text/header-bin --license MIT --format=json)
-          "$RUNNER_TEMP/publisher" apply "${target[@]}" > "$RUNNER_TEMP/first.json"
-          jq -e '.status == "applied" and .release.tag == "v0.0.6" and .gentoo_version == "0.0.6"' "$RUNNER_TEMP/first.json"
-          "$RUNNER_TEMP/publisher" apply "${target[@]}" > "$RUNNER_TEMP/repeat.json"
-          jq -e '.status == "noop"' "$RUNNER_TEMP/repeat.json"
+          target=(--overlay-dir "$GITHUB_WORKSPACE/overlay" --release-repository arran4/header --source github-release --package app-text/header-bin --license MIT --format=json)
           cd overlay
-          git diff --exit-code
-          git diff --cached --exit-code
-          while IFS= read -r -d '' file; do
-            case "$file" in
-              app-text/header-bin/*|metadata/md5-cache/app-text/header-bin-0.0.6) ;;
-              *) printf 'Unexpected untracked file: %s\n' "$file" >&2; exit 1 ;;
-            esac
-          done < <(git ls-files --others --exclude-standard -z)
-          test -f app-text/header-bin/header-bin-0.0.6.ebuild
-          bash -n app-text/header-bin/header-bin-0.0.6.ebuild
+          git config user.name "Smoke test"
+          git config user.email "smoke@example.invalid"
+          baseline="$(git rev-parse HEAD)"
+          for version in 0.0.5 0.0.6; do
+            "$RUNNER_TEMP/publisher" apply --tag "v$version" "${target[@]}" > "$RUNNER_TEMP/first.json"
+            jq -e --arg version "$version" '.status == "applied" and .release.tag == ("v"+$version) and .gentoo_version == $version' "$RUNNER_TEMP/first.json"
+            "$RUNNER_TEMP/publisher" apply --tag "v$version" "${target[@]}" > "$RUNNER_TEMP/repeat.json"
+            jq -e '.status == "noop"' "$RUNNER_TEMP/repeat.json"
+            git add -- app-text/header-bin
+            git commit -m "Smoke: publish header $version"
+            test -z "$(git status --porcelain)"
+          done
+          cat > "$RUNNER_TEMP/revision.yaml" <<'YAML'
+          version: 1
+          gentoo_overlays:
+            - name: header
+              category: app-text
+              description: Smoke test revised package description
+          YAML
+          "$RUNNER_TEMP/publisher" apply --tag v0.0.6 --config "$RUNNER_TEMP/revision.yaml" "${target[@]}" > "$RUNNER_TEMP/revision.json"
+          jq -e '.status == "applied" and .gentoo_version == "0.0.6-r1"' "$RUNNER_TEMP/revision.json"
+          "$RUNNER_TEMP/publisher" apply --tag v0.0.6 --config "$RUNNER_TEMP/revision.yaml" "${target[@]}" > "$RUNNER_TEMP/repeat.json"
+          jq -e '.status == "noop" and .gentoo_version == "0.0.6-r1"' "$RUNNER_TEMP/repeat.json"
+          git add -- app-text/header-bin
+          git commit -m 'Smoke: publish header 0.0.6-r1'
+          test -z "$(git status --porcelain)"
+          for version in 0.0.5 0.0.6 0.0.6-r1; do
+            bash -n "app-text/header-bin/header-bin-$version.ebuild"
+          done
+          test "$(find app-text/header-bin -name '*.ebuild' | wc -l)" -eq 3
+          git diff --exit-code "$baseline" HEAD -- . ':!app-text/header-bin'
+          git log --oneline "$baseline"..HEAD
+          git format-patch --stdout "$baseline"..HEAD > "$RUNNER_TEMP/publisher-generated.patch"
 
       - name: Independently validate Manifest records
         working-directory: overlay
@@ -116,7 +134,7 @@ jobs:
                       expected[kind, name] = True
               assert set(expected) == {key for key in records if key[0] != "DIST"}, package
               if package.name == "header-bin":
-                  assert sum(kind == "DIST" for kind, _ in records) == 3, records
+                  assert sum(kind == "DIST" for kind, _ in records) == 6, records
               else:
                   assert not any(kind == "DIST" for kind, _ in records), records
           PY
@@ -136,15 +154,78 @@ jobs:
               mkdir -p /etc/portage/repos.conf /etc/portage/package.accept_keywords
               printf "%s\n" "[gentoo]" "location = /var/db/repos/gentoo" > /etc/portage/repos.conf/gentoo.conf
               printf "%s\n" "[gentoo-overlay-publisher-smoke-overlay]" "location = /var/db/repos/smoke" "masters = gentoo" > /etc/portage/repos.conf/smoke.conf
-              printf "%s\n" "=app-text/header-bin-0.0.6 ~amd64" "=app-misc/overlay-publisher-smoke-0.1.0 ~amd64" > /etc/portage/package.accept_keywords/smoke
+              printf "%s\n" "app-text/header-bin ~amd64" "=app-misc/overlay-publisher-smoke-0.1.0 ~amd64" > /etc/portage/package.accept_keywords/smoke
               emerge --color=n --ask=n --oneshot --verbose \
-                =app-text/header-bin-0.0.6::gentoo-overlay-publisher-smoke-overlay \
                 =app-misc/overlay-publisher-smoke-0.1.0::gentoo-overlay-publisher-smoke-overlay
-              test -x /usr/bin/header
-              /usr/bin/header --help
+              for version in 0.0.5 0.0.6 0.0.6-r1; do
+                atom="=app-text/header-bin-$version"
+                emerge --color=n --ask=n --oneshot --verbose "$atom::gentoo-overlay-publisher-smoke-overlay"
+                test -d "/var/db/pkg/app-text/header-bin-$version"
+                test "$(find /var/db/pkg/app-text -maxdepth 1 -name "header-bin-*" | wc -l)" -eq 1
+                test -x /usr/bin/header
+                /usr/bin/header --help
+                printf "Verified installed header %s\n" "$version"
+              done
               /usr/bin/overlay-publisher-smoke | grep -Fx "Gentoo Overlay Publisher smoke fixture 0.1.0"
             ' > "$RUNNER_TEMP/portage.log" 2>&1; then
             tail -100 "$RUNNER_TEMP/portage.log" | sed -E 's#(https?://[^ ?]+)\?[^ ]*#\1?<redacted>#g'
             exit 1
           fi
           grep -E '>>> .*merged\.|Gentoo Overlay Publisher smoke fixture' "$RUNNER_TEMP/portage.log"
+
+      - name: Exercise retention without altering retained baseline
+        shell: bash
+        env:
+          GENTOO_SOURCE_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/revision.yaml" "$RUNNER_TEMP/retention.yaml"
+          printf '    keep_versions: 1\n    version_retention_strategy: keep_latest\n' >> "$RUNNER_TEMP/retention.yaml"
+          cd overlay
+          target=(--overlay-dir "$PWD" --release-repository arran4/header --source github-release --tag v0.0.6 --package app-text/header-bin --license MIT --config "$RUNNER_TEMP/retention.yaml" --format=json)
+          "$RUNNER_TEMP/publisher" apply "${target[@]}" > "$RUNNER_TEMP/retention.json"
+          jq -e '.status == "applied" and .gentoo_version == "0.0.6-r1"' "$RUNNER_TEMP/retention.json"
+          test -f app-text/header-bin/header-bin-0.0.6-r1.ebuild
+          test "$(find app-text/header-bin -name '*.ebuild' | wc -l)" -eq 1
+          test "$(awk '$1 == "DIST" { n++ } END {print n+0}' app-text/header-bin/Manifest)" -eq 3
+          git diff --exit-code HEAD -- . ':!app-text/header-bin'
+          "$RUNNER_TEMP/publisher" apply "${target[@]}" > "$RUNNER_TEMP/retention-rerun.json"
+          jq -e '.status == "noop"' "$RUNNER_TEMP/retention-rerun.json"
+          git add -- app-text/header-bin
+          git commit -m 'Smoke: retain latest header revision'
+          git format-patch --stdout HEAD^..HEAD > "$RUNNER_TEMP/publisher-retention.patch"
+          git checkout --detach HEAD^
+
+      - name: Check out independent G2 linter
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arran4/g2
+          ref: 0cb1cfb89ca9336a568ba8684eab73c5161b751f
+          path: g2
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: g2/go.mod
+          cache: false
+
+      - name: Build independent G2 linter
+        working-directory: g2
+        run: go build -trimpath -o "$RUNNER_TEMP/g2" ./cmd/g2
+
+      - name: Upload generated package history for inspection
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-overlay-${{ matrix.fixture }}
+          path: |
+            overlay/app-text/header-bin/
+            ${{ runner.temp }}/publisher-generated.patch
+            ${{ runner.temp }}/publisher-retention.patch
+          if-no-files-found: warn
+
+      - name: Lint entire generated overlay with G2
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/g2" lint repo -format github-actions -fail-severity error "$GITHUB_WORKSPACE/overlay"
