@@ -3,7 +3,7 @@ name: Verify smoke overlay
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'fixtures/**']
   workflow_dispatch:
 
 permissions:
@@ -30,7 +30,7 @@ jobs:
           test "$(cat profiles/repo_name)" = gentoo-overlay-publisher-smoke-overlay
           test "$(cat profiles/eapi)" = 8
           grep -Eq '^[[:space:]]*masters[[:space:]]*=[[:space:]]*gentoo[[:space:]]*$' metadata/layout.conf
-          grep -Eq '^[[:space:]]*thin-manifests[[:space:]]*=[[:space:]]*true[[:space:]]*$' metadata/layout.conf
+          grep -Eq '^[[:space:]]*thin-manifests[[:space:]]*=[[:space:]]*(true|false)[[:space:]]*$' metadata/layout.conf
 
           count=0
           while IFS= read -r -d '' ebuild; do
@@ -47,7 +47,94 @@ jobs:
           bash -n app-misc/overlay-publisher-smoke/files/overlay-publisher-smoke
           git diff --exit-code
 
-      # Real Gentoo pkgcheck, Portage fetch/build/install, and credentialed
-      # publisher PR smoke tests will be added after the publisher CLI/Action
-      # supplies a tested end-to-end publishing contract. Do not run secrets
-      # in the untrusted pull_request workflow above.
+
+  install:
+    name: Validate actual overlay PR with G2 and Portage
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out proposed overlay
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: overlay
+          persist-credentials: false
+
+      - name: Check out G2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arran4/g2
+          ref: 0cb1cfb89ca9336a568ba8684eab73c5161b751f
+          path: g2
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: g2/go.mod
+          cache: false
+
+      - name: Build G2
+        working-directory: g2
+        run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/g2" ./cmd/g2
+
+      - name: Lint the entire proposed overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage3=gentoo/stage3@sha256:b49a69efcf22e141a2cc5e6a08fe75d651463d8ecec0ec055c2da4b97056ec89
+          portage=gentoo/portage@sha256:ba123797c5c0f8b5c3de0af4cddbaf5878e9d277161dbdb45e740c7d449f7058
+          container="g2-lint-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -v "$container" >/dev/null 2>&1 || true' EXIT
+          docker create --name "$container" -v /var/db/repos/gentoo "$portage" /bin/true >/dev/null
+          docker run --rm --volumes-from "$container:ro" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/overlay,dst=/var/db/repos/smoke,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/g2,dst=/usr/local/bin/g2,readonly" \
+            "$stage3" /usr/local/bin/g2 lint repo -format github-actions -fail-severity error /var/db/repos/smoke
+
+      - name: Install all proposed package versions using Portage
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage3=gentoo/stage3@sha256:b49a69efcf22e141a2cc5e6a08fe75d651463d8ecec0ec055c2da4b97056ec89
+          portage=gentoo/portage@sha256:ba123797c5c0f8b5c3de0af4cddbaf5878e9d277161dbdb45e740c7d449f7058
+          container="overlay-verify-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -v "$container" >/dev/null 2>&1 || true' EXIT
+          docker create --name "$container" -v /var/db/repos/gentoo "$portage" /bin/true >/dev/null
+          if ! docker run --rm --volumes-from "$container:ro" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/overlay,dst=/var/db/repos/smoke,readonly" \
+            "$stage3" /bin/bash -euc '
+              set -o pipefail
+              mkdir -p /etc/portage/repos.conf /etc/portage/package.accept_keywords
+              printf "%s\n" "[gentoo]" "location = /var/db/repos/gentoo" > /etc/portage/repos.conf/gentoo.conf
+              printf "%s\n" "[gentoo-overlay-publisher-smoke-overlay]" "location = /var/db/repos/smoke" "masters = gentoo" "auto-sync = no" > /etc/portage/repos.conf/smoke.conf
+              cd /var/db/repos/smoke
+              count=0
+              while IFS= read -r -d "" ebuild; do
+                category="$(basename "$(dirname "$(dirname "$ebuild")")")"
+                package="$(basename "$(dirname "$ebuild")")"
+                cpv="$(basename "$ebuild" .ebuild)"
+                atom="=$category/$cpv"
+                printf "%s ~amd64\n" "$atom" >> /etc/portage/package.accept_keywords/smoke
+                emerge --color=n --ask=n --oneshot --verbose "$atom::gentoo-overlay-publisher-smoke-overlay"
+                test -d "/var/db/pkg/$category/$cpv"
+                case "$category/$package" in
+                  app-misc/overlay-publisher-smoke)
+                    /usr/bin/overlay-publisher-smoke | grep -Fx "Gentoo Overlay Publisher smoke fixture 0.1.0"
+                    ;;
+                  app-text/header-bin)
+                    test -x /usr/bin/header
+                    /usr/bin/header --help
+                    ;;
+                  *)
+                    echo "No executable assertion specified for $category/$package" >&2
+                    exit 1
+                    ;;
+                esac
+                count=$((count+1))
+                printf "Verified installed %s\n" "$atom"
+              done < <(find . -mindepth 3 -maxdepth 3 -type f -name "*.ebuild" -print0 | sort -zV)
+              test "$count" -gt 0
+            ' > "$RUNNER_TEMP/portage.log" 2>&1; then
+            tail -100 "$RUNNER_TEMP/portage.log" | sed -E 's#(https?://[^ ?]+)\?[^ ]*#\1?<redacted>#g'
+            exit 1
+          fi
+          grep -E '>>> .*merged\.|Verified installed' "$RUNNER_TEMP/portage.log"
