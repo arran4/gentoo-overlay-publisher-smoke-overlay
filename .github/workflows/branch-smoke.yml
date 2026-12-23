@@ -3,6 +3,11 @@ name: Test publisher against overlay branches
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      download_overlay:
+        description: Download generated overlay for manual inspection
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -218,17 +223,6 @@ jobs:
         working-directory: g2
         run: CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/g2" ./cmd/g2
 
-      - name: Upload generated package history for inspection
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: generated-overlay-${{ matrix.fixture }}
-          path: |
-            overlay/app-text/header-bin/
-            ${{ runner.temp }}/publisher-generated.patch
-            ${{ runner.temp }}/publisher-retention.patch
-          if-no-files-found: warn
-
       - name: Lint entire generated overlay with G2
         shell: bash
         run: |
@@ -242,3 +236,15 @@ jobs:
             --mount "type=bind,src=$GITHUB_WORKSPACE/overlay,dst=/var/db/repos/smoke,readonly" \
             --mount "type=bind,src=$RUNNER_TEMP/g2,dst=/usr/local/bin/g2,readonly" \
             "$stage3" /usr/local/bin/g2 lint repo -format github-actions -fail-severity error /var/db/repos/smoke
+
+      - name: Upload generated package history for inspection
+        if: ${{ failure() || (github.event_name == 'workflow_dispatch' && inputs.download_overlay == true) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-overlay-${{ matrix.fixture }}
+          path: |
+            overlay/app-text/header-bin/
+            ${{ runner.temp }}/publisher-generated.patch
+            ${{ runner.temp }}/publisher-retention.patch
+          if-no-files-found: warn
+          retention-days: 1
